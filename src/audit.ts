@@ -17,6 +17,9 @@ export interface SshSessionStart {
   approved?: boolean;
   outcome?: string;
   leaseExpiresAt?: string | null;
+  // Approved exec command exactly as shown in Telegram (placeholders, never secret values).
+  command?: string | null;
+  commandSha256?: string | null;
 }
 
 export interface SshSessionUpdate {
@@ -52,6 +55,8 @@ export interface SshSessionRecord {
   leaseExpiresAt: string | null;
   exitStatus: number | null;
   closeReason: string | null;
+  command: string | null;
+  commandSha256: string | null;
 }
 
 export interface FtpSessionStart {
@@ -277,6 +282,8 @@ export class AuditLogger {
     // Optional request provenance (multi-user): who triggered the call and why.
     try { this.db.exec('ALTER TABLE requests ADD COLUMN request_user TEXT'); } catch { /* already exists */ }
     try { this.db.exec('ALTER TABLE requests ADD COLUMN request_reason TEXT'); } catch { /* already exists */ }
+    try { this.db.exec('ALTER TABLE ssh_sessions ADD COLUMN command TEXT'); } catch { /* already exists */ }
+    try { this.db.exec('ALTER TABLE ssh_sessions ADD COLUMN command_sha256 TEXT'); } catch { /* already exists */ }
     try { this.db.exec("ALTER TABLE ftp_sessions ADD COLUMN access_mode TEXT CHECK (access_mode IN ('read_only', 'read_write'))"); } catch { /* already exists */ }
   }
 
@@ -636,12 +643,13 @@ export class AuditLogger {
     this.db.prepare(`
       INSERT INTO ssh_sessions (
         id, started_at, updated_at, service, client_ip, target_host, target_port,
-        upstream_user, action, approved, outcome, lease_expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        upstream_user, action, approved, outcome, lease_expires_at, command, command_sha256
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       entry.id, now, now, entry.service, entry.clientIp, entry.targetHost ?? null,
       entry.targetPort ?? null, entry.upstreamUser ?? null, entry.action, entry.approved ? 1 : 0,
-      entry.outcome ?? 'pending_approval', entry.leaseExpiresAt ?? null
+      entry.outcome ?? 'pending_approval', entry.leaseExpiresAt ?? null,
+      entry.command ?? null, entry.commandSha256 ?? null
     );
   }
 
@@ -731,7 +739,9 @@ export class AuditLogger {
         outcome,
         lease_expires_at AS leaseExpiresAt,
         exit_status AS exitStatus,
-        close_reason AS closeReason
+        close_reason AS closeReason,
+        command,
+        command_sha256 AS commandSha256
       FROM ssh_sessions
       ORDER BY started_at DESC
       LIMIT ?

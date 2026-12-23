@@ -13,6 +13,9 @@ const eventsPath = path.join(resultsDir, 'events.ndjson');
 const readyPath = path.join(resultsDir, 'broker.ready');
 const upstreamPrivateKeyPath = '/e2e-secrets/upstream_identity';
 const upstreamHostPublicKeyPath = '/e2e-config/upstream_host.pub';
+// Must match scripts/test-ssh-gateway-e2e.sh. Contains quotes, $(...) and
+// backticks: it must reach the upstream as data and never run as syntax.
+const E2E_COMMAND_SECRET = 'cg-e2e-s3cr\'et"; touch /tmp/cg-e2e-pwned; echo $(id) `id` #';
 
 function readOpenSshPublicKey(filePath) {
   const fields = fs.readFileSync(filePath, 'utf8').trim().split(/\s+/);
@@ -62,12 +65,26 @@ async function main() {
           type: 'plugin',
           token: 'unused',
           pluginPath: 'e2e-memory-key',
-          pluginConfig: {},
+          // Only names are read from config; values come from the plugin.
+          pluginConfig: { commandSecrets: { e2e_token: 'resolved-by-plugin' } },
         },
         policy: { default: 'require_approval' },
         ssh: process.env.E2E_TRUST_ON_FIRST_USE === '1'
-          ? { trustOnFirstUse: true, allowPrivateTarget: true }
-          : { knownHostKey, allowPrivateTarget: true },
+          ? { trustOnFirstUse: true, allowPrivateTarget: true, allowShell: true }
+          : { knownHostKey, allowPrivateTarget: true, allowShell: true },
+      },
+      // Same upstream with the default policy: interactive shells disabled.
+      noshell: {
+        protocol: 'ssh',
+        upstream: 'ssh://upstream:2222',
+        auth: {
+          type: 'plugin',
+          token: 'unused',
+          pluginPath: 'e2e-memory-key',
+          pluginConfig: {},
+        },
+        policy: { default: 'require_approval' },
+        ssh: { knownHostKey, allowPrivateTarget: true },
       },
     },
     security: {
@@ -124,7 +141,12 @@ async function main() {
       if (context.serviceName !== 'production') {
         throw new Error('unexpected E2E SSH service');
       }
-      return { username: 'deploy', privateKey: Buffer.from(retainedPrivateKey) };
+      return {
+        username: 'deploy',
+        privateKey: Buffer.from(retainedPrivateKey),
+        // Hostile value: quotes and shell syntax must arrive as plain data.
+        commandSecrets: { e2e_token: E2E_COMMAND_SECRET },
+      };
     },
   };
 

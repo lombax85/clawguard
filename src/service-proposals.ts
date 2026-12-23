@@ -135,7 +135,7 @@ function normalizeProposal(name: unknown, input: unknown, config: Config): Obj {
   doc.protocol ??= 'http';
   for (const [section, allowed] of Object.entries({
     http: ['allowedMethods', 'allowPrivateTarget', 'noCheckCertificate'],
-    ssh: ['knownHostKey', 'allowPrivateTarget', 'trustOnFirstUse'],
+    ssh: ['knownHostKey', 'allowPrivateTarget', 'trustOnFirstUse', 'allowShell'],
     ftp: ['allowPrivateTarget', 'tlsMode', 'root', 'noCheckCertificate'],
     policy: ['default', 'rules'],
   })) {

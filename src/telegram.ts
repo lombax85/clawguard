@@ -12,6 +12,8 @@ import { ServiceConfig } from './types';
 import { TelegramServiceMenu } from './telegram-service-menu';
 import { TelegramScopeMenu } from './telegram-scope-menu';
 import type { WebhookNotifier } from './webhook';
+import type { SshCommandSummary } from './ssh-command';
+import { escapeTelegramHtml, TELEGRAM_MAX_MESSAGE_LENGTH } from './telegram-html';
 import {
   TelegramPollingRecovery,
   TelegramPollingRecoveryOptions,
@@ -96,6 +98,74 @@ export function approvalInfoLines(info?: RequestApprovalInfo): string[] {
   return lines;
 }
 
+/** HTML variant of metaLines for messages that use parse_mode HTML. */
+function htmlMetaLines(meta?: RequestMeta): string[] {
+  if (!meta) return [];
+  const lines: string[] = [];
+  if (meta.user) lines.push(`👤 User: <b>${escapeTelegramHtml(meta.user)}</b>`);
+  if (meta.reason) lines.push(`📝 Reason: <i>${escapeTelegramHtml(meta.reason)}</i>`);
+  return lines;
+}
+
+export interface SshApprovalMessage {
+  /** Shown while the decision is pending: includes the exact command. */
+  readonly pending: string;
+  /** Kept in the chat after the decision: the command is replaced by its hash. */
+  readonly decided: string;
+}
+
+/**
+ * Build the SSH approval message (parse_mode HTML). The command is rendered
+ * verbatim inside <pre> (only &, < and > are entity-escaped), never
+ * sanitized or truncated: what the approver reads is what will run.
+ */
+export function buildSshApprovalMessage(params: {
+  requestId: string;
+  service: string;
+  path: string;
+  agentIp: string;
+  meta?: RequestMeta;
+  command?: SshCommandSummary;
+  time?: Date;
+}): SshApprovalMessage {
+  const { command } = params;
+  const time = (params.time ?? new Date()).toLocaleString('it-IT', { timeZone: 'Europe/Rome' });
+  const head = [
+    command
+      ? `🛡️ <b>ClawGuard — SSH Command Approval</b>`
+      : `🛡️ <b>ClawGuard — SSH Interactive Shell Approval</b>`,
+    ``,
+    `🔹 Service: <b>${escapeTelegramHtml(params.service)}</b>`,
+    `🔹 Session: <code>${escapeTelegramHtml(params.path)}</code>`,
+    ...htmlMetaLines(params.meta),
+  ];
+  const secrets = command && command.secretNames.length > 0
+    ? [
+      `🔑 Secrets injected after approval: ${command.secretNames.map((name) => `<code>${escapeTelegramHtml(name)}</code>`).join(', ')}`,
+      `⚠️ The whole command can read these secrets; temporary /allow grants do not apply to it.`,
+    ]
+    : [];
+  const tail = [
+    `🔹 Agent IP: <code>${escapeTelegramHtml(params.agentIp)}</code>`,
+    `🔹 Time: ${escapeTelegramHtml(time)}`,
+    `🔹 Request ID: <code>${escapeTelegramHtml(params.requestId)}</code>`,
+    ``,
+    command
+      ? `This approval is valid for this command only.`
+      : `⚠️ An interactive shell approval covers every command typed in the session.`,
+  ];
+  const pendingCommand = command
+    ? [`💻 Command:`, `<pre>${escapeTelegramHtml(command.command)}</pre>`]
+    : [];
+  const decidedCommand = command
+    ? [`💻 Command: <i>hidden after the decision</i> (SHA-256 <code>${command.sha256.slice(0, 16)}</code>)`]
+    : [];
+  return {
+    pending: [...head, ...pendingCommand, ...secrets, ...tail].join('\n'),
+    decided: [...head, ...decidedCommand, ...secrets, ...tail].join('\n'),
+  };
+}
+
 export interface TelegramHealth {
   paired: boolean;
   polling: boolean;
@@ -138,6 +208,11 @@ export class TelegramNotifier {
   private serviceMenu: TelegramServiceMenu;
   private scopeMenu: TelegramScopeMenu;
   private httpMessages = new Map<string, { messageId: number; actions: Set<string> }>();
+  // Requests whose message uses parse_mode HTML (SSH approvals).
+  private htmlRequests = new Set<string>();
+  // Sent SSH approval messages not yet edited by a decision. If the request
+  // ends any other way (timeout, shutdown), the command is still removed.
+  private sshMessages = new Map<string, { messageId: number; decidedText: string }>();
   private webhookAlerts?: WebhookNotifier;
 
   constructor(
@@ -450,7 +525,24 @@ export class TelegramNotifier {
     this.pendingCallbacks.delete(requestId);
     this.pendingTexts.delete(requestId);
     this.httpMessages.delete(requestId);
+    this.htmlRequests.delete(requestId);
     this.scopeMenu.clear(requestId);
+    this.closeSshMessage(requestId);
+  }
+
+  /** Replace an undecided SSH approval message with its command-free version. */
+  private closeSshMessage(requestId: string): void {
+    const message = this.sshMessages.get(requestId);
+    if (!message) return;
+    this.sshMessages.delete(requestId);
+    const text = `${message.decidedText}\n\n⏰ <b>Not approved</b> (expired or cancelled)`;
+    void this.bot.editMessageText(text, {
+      chat_id: this.config.chatId,
+      message_id: message.messageId,
+      parse_mode: 'HTML',
+    }).catch((err: unknown) => {
+      console.error(`❌ Telegram SSH message cleanup error: ${err instanceof Error ? err.message : err}`);
+    });
   }
 
   private failPendingApprovals(approvedBy: string): void {
@@ -458,7 +550,9 @@ export class TelegramNotifier {
     this.pendingCallbacks.clear();
     this.pendingTexts.clear();
     this.httpMessages.clear();
+    this.htmlRequests.clear();
     this.scopeMenu.clear();
+    for (const requestId of [...this.sshMessages.keys()]) this.closeSshMessage(requestId);
     for (const callback of pending) {
       try {
         callback(false, 0, approvedBy, false);
@@ -703,7 +797,14 @@ export class TelegramNotifier {
 
       const userName = query.from.first_name || query.from.username || 'unknown';
       const originalText = this.pendingTexts.get(requestId) || '';
-      const editOpts = { chat_id: query.message.chat.id, message_id: query.message.message_id, parse_mode: 'Markdown' as const };
+      const html = this.htmlRequests.has(requestId);
+      // The decision edit below replaces the message; no separate cleanup.
+      this.sshMessages.delete(requestId);
+      const editOpts = {
+        chat_id: query.message.chat.id,
+        message_id: query.message.message_id,
+        parse_mode: html ? 'HTML' as const : 'Markdown' as const,
+      };
       let approved = false;
       let ttlSeconds = 0;
       let pathScoped = false;
@@ -797,6 +898,10 @@ export class TelegramNotifier {
           break;
         default:
           break;
+      }
+
+      if (html) {
+        finalText = `${originalText}\n\n<b>${escapeTelegramHtml(ackText)}</b> by ${escapeTelegramHtml(userName)}`;
       }
 
       try {
@@ -925,7 +1030,8 @@ export class TelegramNotifier {
     service: string,
     path: string,
     agentIp: string,
-    meta?: RequestMeta
+    meta?: RequestMeta,
+    command?: SshCommandSummary
   ): Promise<{ approved: boolean; approvedBy: string }> {
     if (!this.isConfiguredChatPaired()) {
       console.log('❌ Cannot request SSH approval: configured Telegram chat is not paired');
@@ -936,30 +1042,26 @@ export class TelegramNotifier {
       return { approved: false, approvedBy: 'telegram_polling_unavailable' };
     }
 
+    const message = buildSshApprovalMessage({ requestId, service, path, agentIp, meta, command });
+    // Never send a shortened command: an oversized message fails closed.
+    if (message.pending.length > TELEGRAM_MAX_MESSAGE_LENGTH) {
+      console.error(`❌ SSH approval message too long for Telegram: requestId=${requestId}`);
+      return { approved: false, approvedBy: 'message_too_long' };
+    }
+
     return new Promise((resolve) => {
       const callback: ApprovalCallback = (approved, _ttlSeconds, approvedBy) => {
         resolve({ approved, approvedBy });
       };
 
       this.pendingCallbacks.set(requestId, callback);
-
-      const text: string = [
-        `🛡️ *ClawGuard — SSH Session Approval*`,
-        ``,
-        `🔹 Service: *${sanitizeForTelegram(service)}*`,
-        `🔹 Session: \`${sanitizeForTelegram(path)}\``,
-        ...metaLines(meta),
-        `🔹 Agent IP: \`${sanitizeForTelegram(agentIp)}\``,
-        `🔹 Time: ${new Date().toLocaleString('it-IT', { timeZone: 'Europe/Rome' })}`,
-        `🔹 Request ID: \`${requestId}\``,
-        ``,
-        `This approval is valid for this SSH session only.`,
-      ].join('\n');
-
-      this.pendingTexts.set(requestId, text);
+      // After the decision only the command-free text stays in the chat.
+      this.pendingTexts.set(requestId, message.decided);
+      this.htmlRequests.add(requestId);
 
       (async () => {
-        const sent = await this.safeSendMessage(this.config.chatId, text, this.sendOptions({
+        const sent = await this.safeSendMessage(this.config.chatId, message.pending, this.sendOptions({
+          parse_mode: 'HTML',
           reply_markup: buildSshSessionApprovalKeyboard(requestId),
         }));
 
@@ -968,6 +1070,10 @@ export class TelegramNotifier {
           resolve({ approved: false, approvedBy: 'telegram_error' });
           return;
         }
+
+        this.sshMessages.set(requestId, { messageId: sent.message_id, decidedText: message.decided });
+        // The request may have ended while the message was in flight.
+        if (!this.pendingCallbacks.has(requestId)) this.closeSshMessage(requestId);
 
         console.log(`📤 Telegram SSH approval request sent: requestId=${requestId} service=${service}`);
       })().catch((err) => {
@@ -1066,6 +1172,49 @@ export class TelegramNotifier {
     for (const chatId of chatIds) {
       // fire-and-forget; errors surface via safeSendMessage logging
       this.safeSendMessage(chatId, text, this.sendOptions({ disable_notification: options?.silent === true }));
+    }
+  }
+
+  /**
+   * Info-only notification for an SSH session admitted by a temporary
+   * /allow grant. The exact command is included (HTML, never truncated).
+   */
+  notifySshAutoApproved(
+    service: string,
+    path: string,
+    agentIp: string,
+    reason: string,
+    meta?: RequestMeta,
+    command?: SshCommandSummary,
+    options?: { silent?: boolean },
+  ): void {
+    const chatIds = this.audit.getShowlogEnabledChatIds().filter(chatId => this.isConfiguredChat(chatId));
+    if (chatIds.length === 0) return;
+
+    const text = [
+      `ℹ️ <b>ClawGuard — Auto-approved SSH ${command ? 'command' : 'shell'}</b>`,
+      ``,
+      `🔹 Service: <b>${escapeTelegramHtml(service)}</b>`,
+      `🔹 Session: <code>${escapeTelegramHtml(path)}</code>`,
+      ...htmlMetaLines(meta),
+      ...(command ? [`💻 Command:`, `<pre>${escapeTelegramHtml(command.command)}</pre>`] : []),
+      ...(command && command.secretNames.length > 0
+        ? [`🔑 Secrets injected: ${command.secretNames.map((name) => `<code>${escapeTelegramHtml(name)}</code>`).join(', ')}`]
+        : []),
+      `🔹 Agent IP: <code>${escapeTelegramHtml(agentIp)}</code>`,
+      `🔹 Time: ${escapeTelegramHtml(new Date().toLocaleString('it-IT', { timeZone: 'Europe/Rome' }))}`,
+      `🔹 Auto-approve: <i>${escapeTelegramHtml(reason)}</i>`,
+    ].join('\n');
+    if (text.length > TELEGRAM_MAX_MESSAGE_LENGTH) {
+      console.error(`❌ SSH auto-approval notice too long for Telegram (service: ${service})`);
+      return;
+    }
+
+    for (const chatId of chatIds) {
+      this.safeSendMessage(chatId, text, this.sendOptions({
+        parse_mode: 'HTML',
+        disable_notification: options?.silent === true,
+      }));
     }
   }
 

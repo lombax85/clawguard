@@ -372,21 +372,30 @@ short-lived agent sockets.
 
 ### Connect
 
-Use the configured service alias as the first forced-command argument. An
-interactive session needs a TTY. Add `--reason` before the human-readable
-purpose that will be shown in the Telegram approval:
-
-```bash
-ssh -t gateway@CLAWGUARD_HOST -p 2222 -- \
-  production-ssh --reason "Investigate deployment failure"
-```
-
-Execute one remote command by separating the reason from the upstream command
-with a second `--`:
+Use the configured service alias as the first forced-command argument. Add
+`--reason` before the human-readable purpose, then a second `--` before the
+remote command. Telegram shows both the reason and the **exact command**:
 
 ```bash
 ssh gateway@CLAWGUARD_HOST -p 2222 -- \
   production-ssh --reason "Check the remote kernel version" -- uname -a
+```
+
+Commands are limited to 2048 printable ASCII characters. Never write a
+password in a command: store it in `auth.pluginConfig.commandSecrets` and
+reference it as `{{secret:NAME}}`; Telegram shows the placeholder and the value
+is bound only after approval, always with an explicit Telegram decision (a
+temporary `/allow` grant does not cover commands with placeholders). Commands
+that look like they contain a literal secret are refused. See
+[the SSH gateway README](../ssh-gateway/README.md#secrets-in-commands-secretname).
+
+Interactive shells are disabled by default because an approval would cover
+only opening the session. To allow them on a service, set
+`ssh.allowShell: true` and connect with a TTY:
+
+```bash
+ssh -t gateway@CLAWGUARD_HOST -p 2222 -- \
+  production-ssh --reason "Investigate deployment failure"
 ```
 
 Each attempt normally produces a new Telegram request. SSH does not use HTTP

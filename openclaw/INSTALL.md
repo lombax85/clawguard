@@ -322,7 +322,7 @@ Key points:
 ClawGuard can also expose experimental, separately configured protocol
 gateways. These do not turn the HTTP forwarder into an SSH or FTP proxy:
 
-- SSH shell and single-command sessions enter a restricted stock-OpenSSH
+- SSH single-command sessions (and, if enabled, shells) enter a restricted stock-OpenSSH
   sidecar. A forced command requests Telegram approval, and ClawGuard supplies
   the configured upstream private key through a short-lived agent socket.
 - FTP and explicit FTPS use a short-lived, approved sidecar lease. The client
@@ -339,8 +339,22 @@ the upstream SSH private key or FTP password.
 SSH command shape:
 
 ```bash
-ssh -p GATEWAY_PORT GATEWAY_USER@CLAWGUARD_HOST -- SERVICE_ALIAS -- command args
+ssh -p GATEWAY_PORT GATEWAY_USER@CLAWGUARD_HOST -- \
+  SERVICE_ALIAS --reason "why you need it" -- command args
 ```
+
+The Telegram approver sees your reason **and the exact command**. Keep each
+command short, readable and limited to what the task needs; one command per
+request. Commands must be printable ASCII (max 2048 characters). Interactive
+shells are disabled unless the operator enabled them for that service.
+
+Never write a password, token or key in a command: such commands are refused.
+If the operator configured a command secret for the service, reference it by
+name as `{{secret:NAME}}` (unquoted or inside double quotes, never inside
+single quotes), for example
+`mysql -u app -p{{secret:db_prod}} -e "select 1"`. You never see the value; do
+not try to print, copy or send it anywhere. Ask the operator for the secret
+name; never ask for its value.
 
 For FTP/FTPS listings, prefer the forwarder helper. It reads the privately
 provisioned agent key internally and automatically revokes the lease:

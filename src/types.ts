@@ -17,6 +17,9 @@ export interface SshServiceConfig {
   trustOnFirstUse?: boolean;
   // Private/link-local/loopback literals and DNS answers require this explicit opt-in.
   allowPrivateTarget: boolean;
+  // Interactive shells are disabled by default: an approval would cover only
+  // opening the session, not the commands typed afterwards.
+  allowShell?: boolean;
 }
 
 export interface TemporaryServiceApproval {

@@ -308,3 +308,37 @@ test('getSshCredentialPluginDataDir validates names and remains beneath base', (
     /Invalid SSH credential plugin name/
   );
 });
+
+test('ssh-agent-key exposes validated command secrets and rejects malformed maps', async () => {
+  const tmpDir = makeTmpDir();
+  const plugin = createPlugin();
+  try {
+    await plugin.init(tmpDir, { username: 'deploy', privateKey: 'k', commandSecrets: { db_prod: "p'w" } });
+    const credentials = await plugin.getCredentials({ serviceName: 'production' });
+    assert.deepEqual({ ...credentials.commandSecrets }, { db_prod: "p'w" });
+    for (const commandSecrets of [[], 'x', { 'bad name': 'x' }, { ok: '' }, { ok: 'a\nb' }]) {
+      await assert.rejects(
+        () => plugin.init(tmpDir, { username: 'deploy', privateKey: 'k', commandSecrets }),
+        /commandSecrets/
+      );
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('loader accepts command secrets from third-party plugins only when well formed', async () => {
+  const tmpDir = makeTmpDir();
+  try {
+    const good = writePlugin(tmpDir, 'good-secrets', `exports.createPlugin = () => ({ name: 'good-secrets',
+      async getCredentials() { return { username: 'deploy', privateKey: 'k', commandSecrets: { api: 'v' } }; } });`);
+    const bad = writePlugin(tmpDir, 'bad-secrets', `exports.createPlugin = () => ({ name: 'bad-secrets',
+      async getCredentials() { return { username: 'deploy', privateKey: 'k', commandSecrets: { api: 'a\\nb' } }; } });`);
+    const okPlugin = await loadSshCredentialPlugin('svc-good', good, {}, path.join(tmpDir, 'data'));
+    assert.deepEqual({ ...(await okPlugin.getCredentials({ serviceName: 'svc-good' })).commandSecrets }, { api: 'v' });
+    const badPlugin = await loadSshCredentialPlugin('svc-bad', bad, {}, path.join(tmpDir, 'data'));
+    await assert.rejects(() => badPlugin.getCredentials({ serviceName: 'svc-bad' }), /invalid commandSecrets/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

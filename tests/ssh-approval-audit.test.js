@@ -103,7 +103,7 @@ test('SSH Telegram approval message includes the supplied reason', async () => {
       { reason: 'Investigate deployment failure' }
     );
     await new Promise((resolve) => setImmediate(resolve));
-    assert.match(bot.sent[0], /📝 Reason: _Investigate deployment failure_/);
+    assert.match(bot.sent[0], /📝 Reason: <i>Investigate deployment failure<\/i>/);
     bot.emit('callback_query', {
       id: 'callback-ssh-reason',
       data: 'deny:ssh-reason-message',
@@ -272,8 +272,10 @@ test('SSH audit supports start, update, finalize, and recent metadata', () => {
       targetPort: 22,
       upstreamUser: 'deploy',
       action: 'exec',
+      // The approved command (placeholders only) is recorded with its hash.
+      command: 'df -h',
+      commandSha256: 'a'.repeat(64),
       // Unknown properties are ignored at runtime and have no DB columns.
-      command: 'must-not-be-recorded',
       stream: 'must-not-be-recorded',
       privateKey: 'must-not-be-recorded',
     });
@@ -299,7 +301,8 @@ test('SSH audit supports start, update, finalize, and recent metadata', () => {
     assert.equal(row.exitStatus, 23);
     assert.equal(row.closeReason, 'remote closed cleanly');
     assert.equal(row.leaseExpiresAt, '2026-08-02T10:05:00.000Z');
-    assert.equal(row.command, undefined);
+    assert.equal(row.command, 'df -h');
+    assert.equal(row.commandSha256, 'a'.repeat(64));
     assert.equal(row.stream, undefined);
     assert.equal(row.privateKey, undefined);
     assert.equal(fixture.audit.updateSshSession('missing', { outcome: 'active' }), false);
@@ -323,6 +326,120 @@ test('SSH audit rejects invalid action and target port', () => {
       () => fixture.audit.startSshSession({ ...base, targetPort: 70000 }),
       /Invalid SSH target port/
     );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+class RecordingTelegramBot extends EventEmitter {
+  constructor() {
+    super();
+    this.sent = [];
+    this.edits = [];
+  }
+  onText() {}
+  isPolling() { return true; }
+  async sendMessage(chatId, text, options) {
+    this.sent.push({ chatId, text, options });
+    return { message_id: this.sent.length };
+  }
+  async answerCallbackQuery() {}
+  async editMessageText(text, options) { this.edits.push({ text, options }); }
+  async stopPolling() {}
+  async startPolling() {}
+}
+
+function sshNotifier(bot) {
+  return new TelegramNotifier(
+    { botToken: 'clawguard-managed', chatId: '123', pairing: { enabled: false, secret: '' } },
+    {},
+    { bot }
+  );
+}
+
+const { analyzeSshCommand } = require('../dist/ssh-command');
+
+test('SSH approval shows the exact command verbatim and hides it after the decision', async () => {
+  const bot = new RecordingTelegramBot();
+  const notifier = sshNotifier(bot);
+  const { summary } = analyzeSshCommand('rm -rf /tmp/*_[x]_* `a` <b>&amp; && mysql -p{{secret:db_prod}}');
+  try {
+    const pending = notifier.requestSshSessionApproval(
+      'ssh-command-1', 'production', 'exec configured.internal:22', '192.0.2.10',
+      { reason: 'Clean temp files' }, summary
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    const { text, options } = bot.sent[0];
+    assert.equal(options.parse_mode, 'HTML');
+    assert.ok(text.includes(
+      '<pre>rm -rf /tmp/*_[x]_* `a` &lt;b&gt;&amp;amp; &amp;&amp; mysql -p{{secret:db_prod}}</pre>'
+    ), text);
+    assert.match(text, /🔑 Secrets injected after approval: <code>db_prod<\/code>/);
+    assert.match(text, /valid for this command only/);
+
+    bot.emit('callback_query', {
+      id: 'cb-1', data: 'deny:ssh-command-1',
+      message: { message_id: 1, chat: { id: 123 } },
+      from: { id: 456, first_name: 'Alice <x>' },
+    });
+    assert.deepEqual(await pending, { approved: false, approvedBy: 'Alice <x>' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(bot.edits.length, 1);
+    const edit = bot.edits[0];
+    assert.equal(edit.options.parse_mode, 'HTML');
+    assert.equal(edit.text.includes('rm -rf'), false, 'command removed from the chat history');
+    assert.ok(edit.text.includes(`SHA-256 <code>${summary.sha256.slice(0, 16)}</code>`));
+    assert.match(edit.text, /<b>❌ Denied<\/b> by Alice &lt;x&gt;$/);
+  } finally {
+    await notifier.stop();
+  }
+});
+
+test('an SSH approval that times out is edited to remove the command', async () => {
+  const bot = new RecordingTelegramBot();
+  const notifier = sshNotifier(bot);
+  const { summary } = analyzeSshCommand('df -h /srv');
+  try {
+    void notifier.requestSshSessionApproval('ssh-timeout-1', 'production', 'exec h:22', '192.0.2.10', undefined, summary);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(bot.sent[0].text.includes('<pre>df -h /srv</pre>'));
+    notifier.clearPendingRequest('ssh-timeout-1');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(bot.edits.length, 1);
+    assert.equal(bot.edits[0].text.includes('df -h'), false);
+    assert.match(bot.edits[0].text, /Not approved/);
+    assert.equal(bot.edits[0].options.parse_mode, 'HTML');
+  } finally {
+    await notifier.stop();
+  }
+});
+
+test('an SSH approval that cannot be shown in full fails closed without sending', async () => {
+  const bot = new RecordingTelegramBot();
+  const notifier = sshNotifier(bot);
+  try {
+    const result = await notifier.requestSshSessionApproval('ssh-long-1', 'production', 'exec h:22', '192.0.2.10',
+      { reason: '&'.repeat(500) }, { command: '&'.repeat(2048), sha256: '0'.repeat(64), secretNames: [] });
+    assert.deepEqual(result, { approved: false, approvedBy: 'message_too_long' });
+    assert.equal(bot.sent.length, 0);
+  } finally {
+    await notifier.stop();
+  }
+});
+
+test('ApprovalManager forwards the SSH command to the Telegram approval', async () => {
+  const fixture = createAudit();
+  try {
+    let received;
+    const telegram = {
+      async requestSshSessionApproval(...args) { received = args; return { approved: true, approvedBy: 'Alice' }; },
+      clearPendingRequest() {},
+    };
+    const manager = new ApprovalManager(telegram, fixture.audit, 1000);
+    const { summary } = analyzeSshCommand('uptime');
+    assert.equal(await manager.checkSshSessionApproval('prod', serviceConfig(), 'exec h:22', '10.0.0.8',
+      { reason: 'load' }, 1000, undefined, summary), true);
+    assert.deepEqual(received[5], summary);
   } finally {
     fixture.cleanup();
   }

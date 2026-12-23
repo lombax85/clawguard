@@ -213,12 +213,15 @@ function request(socketPath, requestPath, body, options = {}) {
 }
 
 function openSession(socketPath, body = {}) {
-  return request(socketPath, '/session', {
+  const payload = {
     service: 'production',
     clientIp: '192.0.2.10',
-    action: 'shell',
+    action: 'exec',
+    command: 'uname -a',
     ...body,
-  });
+  };
+  if (payload.action !== 'exec' && !Object.hasOwn(body, 'command')) delete payload.command;
+  return request(socketPath, '/session', payload);
 }
 
 async function waitFor(predicate, timeoutMs = 1000) {
@@ -393,7 +396,8 @@ test('approved session returns only the fixed resolved target and completion rel
 
     assert.equal(opened.status, 201);
     assert.equal(opened.headers['cache-control'], 'no-store');
-    assert.deepEqual(Object.keys(opened.body).sort(), ['agentSocket', 'expiresAt', 'leaseId', 'maxSessionSeconds', 'target']);
+    assert.deepEqual(Object.keys(opened.body).sort(), ['agentSocket', 'expiresAt', 'leaseId', 'maxSessionSeconds', 'remoteCommand', 'target']);
+    assert.equal(opened.body.remoteCommand, 'uname -a');
     assert.equal(opened.body.maxSessionSeconds, 3600);
     assert.deepEqual(opened.body.target, {
       host: RESOLVED_TARGET,
@@ -414,6 +418,11 @@ test('approved session returns only the fixed resolved target and completion rel
     assert.deepEqual(harness.approvalCalls[0][4], {
       reason: 'Check the remote kernel version',
     });
+    assert.deepEqual(harness.approvalCalls[0][7], {
+      command: 'uname -a',
+      sha256: require('node:crypto').createHash('sha256').update('uname -a').digest('hex'),
+      secretNames: [],
+    });
 
     const completed = await request(
       harness.config.sshBroker.socketPath,
@@ -432,6 +441,7 @@ test('approved session returns only the fixed resolved target and completion rel
     });
     assert.equal(harness.audit.starts[0].service, 'production');
     assert.equal(harness.audit.starts[0].action, 'exec');
+    assert.equal(harness.audit.starts[0].command, 'uname -a');
     assert.equal(
       harness.audit.updates.some((entry) =>
         entry.update.targetHost === 'configured.internal' && entry.update.targetPort === 2222),
@@ -966,5 +976,126 @@ test('broker close releases active leases, records shutdown, and removes socket'
   } finally {
     await harness.broker.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('interactive shells are refused before approval unless ssh.allowShell is true', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-broker-shell-'));
+  const harness = makeHarness(tmpDir);
+  try {
+    await harness.broker.start();
+    const denied = await openSession(harness.config.sshBroker.socketPath, { action: 'shell' });
+    assert.equal(denied.status, 403);
+    assert.match(denied.body.error, /interactive SSH shells are disabled/);
+    assert.equal(harness.approvalCalls.length, 0);
+    assert.equal(harness.pluginCalls.length, 0);
+    assert.equal(harness.audit.finals.at(-1).final.outcome, 'shell_disabled');
+
+    harness.config.services.production.ssh.allowShell = true;
+    const allowed = await openSession(harness.config.sshBroker.socketPath, { action: 'shell' });
+    assert.equal(allowed.status, 201, allowed.raw);
+    assert.equal(Object.hasOwn(allowed.body, 'remoteCommand'), false);
+    assert.equal(harness.approvalCalls[0][7], undefined, 'a shell approval carries no command');
+  } finally {
+    await closeHarness(harness, tmpDir);
+  }
+});
+
+test('exec requests must carry one displayable command; shells must not carry one', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-broker-cmd-'));
+  const harness = makeHarness(tmpDir);
+  try {
+    await harness.broker.start();
+    const socket = harness.config.sshBroker.socketPath;
+    for (const [body, pattern] of [
+      [{ command: undefined }, /missing remote command/],
+      [{ command: '' }, /missing remote command/],
+      [{ command: 'ls\nrm -rf /' }, /printable ASCII/],
+      [{ command: 'rm\u200b -rf /' }, /printable ASCII/],
+      [{ command: 'x'.repeat(2049) }, /at most 2048/],
+      [{ action: 'shell', command: 'df -h' }, /must not carry a command/],
+      [{ extra: true }, /invalid session request/],
+    ]) {
+      const payload = { service: 'production', clientIp: '192.0.2.10', action: 'exec', ...body };
+      if (body.command === undefined) delete payload.command;
+      const response = await request(socket, '/session', payload);
+      assert.equal(response.status, 400, JSON.stringify(body));
+      assert.match(response.body.error, pattern);
+    }
+    assert.equal(harness.approvalCalls.length, 0);
+  } finally {
+    await closeHarness(harness, tmpDir);
+  }
+});
+
+test('literal secrets are refused before approval and never recorded', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-broker-literal-'));
+  const harness = makeHarness(tmpDir);
+  try {
+    await harness.broker.start();
+    const response = await openSession(harness.config.sshBroker.socketPath, {
+      command: 'mysql -u app -pTopSecret123 -e "select 1"',
+    });
+    assert.equal(response.status, 400);
+    assert.match(response.body.error, /literal secret/);
+    assert.equal(harness.approvalCalls.length, 0);
+    assert.equal(harness.audit.finals.at(-1).final.outcome, 'command_rejected');
+    assert.equal(JSON.stringify([harness.audit.starts, harness.audit.finals]).includes('TopSecret123'), false);
+  } finally {
+    await closeHarness(harness, tmpDir);
+  }
+});
+
+test('secret placeholders are approved as written and bound only after approval', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-broker-secret-'));
+  const secretValue = "pa'ss; rm -rf /";
+  const harness = makeHarness(tmpDir, {
+    credentials: () => ({
+      username: 'deploy',
+      privateKey: Buffer.from('fake-private-key'),
+      commandSecrets: { db_prod: secretValue },
+    }),
+  });
+  harness.config.services.production.auth.pluginConfig.commandSecrets = { db_prod: 'vault:resolved#x' };
+  const command = 'mysql -u app -p{{secret:db_prod}} -e "select 1"';
+  try {
+    await harness.broker.start();
+    const socket = harness.config.sshBroker.socketPath;
+
+    const unknown = await openSession(socket, { command: 'echo {{secret:other}}' });
+    assert.equal(unknown.status, 400);
+    assert.match(unknown.body.error, /unknown secret placeholder for this service: other/);
+    assert.equal(harness.approvalCalls.length, 0);
+
+    const quoted = await openSession(socket, { command: "echo '{{secret:db_prod}}'" });
+    assert.equal(quoted.status, 400);
+    assert.match(quoted.body.error, /single quotes/);
+
+    const opened = await openSession(socket, { command });
+    assert.equal(opened.status, 201, opened.raw);
+    const approval = harness.approvalCalls.at(-1)[7];
+    assert.equal(approval.command, command, 'the approver sees the placeholder, not the value');
+    assert.deepEqual(approval.secretNames, ['db_prod']);
+    assert.equal(JSON.stringify(harness.approvalCalls).includes(secretValue), false);
+    assert.match(opened.body.remoteCommand, /^_cg_[a-f0-9]{16}_1='pa'\\''ss; rm -rf \/'; mysql -u app -p"\$\{_cg_[a-f0-9]{16}_1\}" -e "select 1"$/);
+    assert.equal(harness.audit.starts.at(-1).command, command);
+    assert.equal(JSON.stringify(harness.audit).includes(secretValue), false);
+  } finally {
+    await closeHarness(harness, tmpDir);
+  }
+});
+
+test('a placeholder the credential plugin cannot satisfy fails after approval without a lease', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-broker-missing-'));
+  const harness = makeHarness(tmpDir);
+  harness.config.services.production.auth.pluginConfig.commandSecrets = { db_prod: 'declared' };
+  try {
+    await harness.broker.start();
+    const response = await openSession(harness.config.sshBroker.socketPath, { command: 'echo {{secret:db_prod}}' });
+    assert.equal(response.status, 502);
+    assert.match(response.body.error, /ssh_command_secret_missing/);
+    assert.equal(harness.createCalls.length, 0);
+  } finally {
+    await closeHarness(harness, tmpDir);
   }
 });

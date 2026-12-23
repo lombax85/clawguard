@@ -5,12 +5,13 @@ import {
   SshCredentialContext,
   SshCredentials,
 } from './ISshCredentialPlugin';
+import { parseCommandSecrets } from '../ssh-command';
 
 /** Kept separate from the HTTP auth-plugin registry by design. */
 const sshCredentialPluginRegistry = new Map<string, ISshCredentialPlugin>();
 
 const BUILTIN_PLUGINS = new Set(['ssh-agent-key']);
-const ALLOWED_CREDENTIAL_FIELDS = new Set(['username', 'privateKey']);
+const ALLOWED_CREDENTIAL_FIELDS = new Set(['username', 'privateKey', 'commandSecrets']);
 const MAX_PRIVATE_KEY_BYTES = 1024 * 1024;
 
 function sanitizePluginName(name: string): string {
@@ -124,8 +125,17 @@ function validateCredentials(value: unknown, pluginName: string): SshCredentials
     throw new Error(`SSH credential plugin "${pluginName}" returned an invalid privateKey`);
   }
 
-  return Object.freeze({ username: raw.username, privateKey });
+  if (raw.commandSecrets === undefined) {
+    return Object.freeze({ username: raw.username, privateKey });
+  }
+  const commandSecrets = parseCommandSecrets(raw.commandSecrets);
+  if (!commandSecrets) {
+    throw new Error(`SSH credential plugin "${pluginName}" returned invalid commandSecrets`);
+  }
+  return Object.freeze({ username: raw.username, privateKey, commandSecrets });
 }
+
+
 
 function wrapPlugin(plugin: ISshCredentialPlugin): ISshCredentialPlugin {
   return Object.freeze({
