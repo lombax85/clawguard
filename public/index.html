@@ -344,8 +344,9 @@
       <input type="text" id="svc-name" placeholder="e.g. openai">
     </div>
     <div class="form-group">
-      <label>Complete service configuration (JSON)</label>
-      <textarea id="svc-config-json" spellcheck="false"></textarea>
+      <label for="svc-config-json">Complete service configuration (JSON)</label>
+      <textarea id="svc-config-json" spellcheck="false" aria-describedby="svc-command-secrets-warning" oninput="updateCommandSecretsWarning()"></textarea>
+      <div id="svc-command-secrets-warning" class="notice warning" role="status" hidden></div>
       <p style="color: var(--text2); font-size: 11px; margin-top: 6px;">
         All protocol, auth, policy, hostname, HTTP, SSH and FTP fields are editable here.
         <code>{"$clawguard":"keep-secret"}</code> keeps the current secret when editing,
@@ -369,6 +370,7 @@
 <div class="modal-overlay" id="ssh-wizard-modal">
   <div class="modal">
     <h3 id="ssh-wizard-title">Add SSH Host</h3>
+    <div id="ssh-command-secrets-warning" class="notice warning" role="status" hidden></div>
     <div class="form-row">
       <div class="form-group">
         <label>Host ID</label>
@@ -473,6 +475,28 @@ let sshScannedHostKeys = [];
 let sshHostKeyScanSignature = '';
 let sshSavedHostKey = '';
 const collapsedGroups = { active: {}, history: {} };
+const SSH_COMMAND_SECRETS_WARNING = 'SSH commandSecrets change ClawGuard’s trust model. An approved command can print the secrets it references and return their values to the agent. Review the full command before approving it.';
+
+function hasSshCommandSecrets(config) {
+  return config?.protocol === 'ssh' && config.auth?.pluginConfig?.commandSecrets != null;
+}
+
+function showCommandSecretsWarning(id, config) {
+  const notice = document.getElementById(id);
+  notice.hidden = !hasSshCommandSecrets(config);
+  notice.textContent = notice.hidden ? '' : SSH_COMMAND_SECRETS_WARNING;
+}
+
+function updateCommandSecretsWarning() {
+  let config;
+  try {
+    config = JSON.parse(document.getElementById('svc-config-json').value);
+  } catch {
+    // Keep an existing warning visible while the user is editing incomplete JSON.
+    return;
+  }
+  showCommandSecretsWarning('svc-command-secrets-warning', config);
+}
 
 // ─── Auth ────────────────────────────────────────
 
@@ -686,7 +710,8 @@ async function reviewProposal(id) {
       table.appendChild(head);
       const labels = { '/http/allowedMethods': 'HTTP methods', '/upstream': 'Upstream', '/protocol': 'Protocol',
         '/hostnames': 'Hostnames', '/policy/default': 'Default policy', '/ftp/root': 'FTP root',
-        '/ssh/knownHostKey': 'SSH host key', '/ssh/trustOnFirstUse': 'SSH first-use trust' };
+        '/ssh/knownHostKey': 'SSH host key', '/ssh/trustOnFirstUse': 'SSH first-use trust',
+        '/ssh/allowShell': 'SSH interactive shell' };
       const display = value => value === undefined ? '(not set)' : value?.$clawguard ? 'Managed credential'
         : Array.isArray(value) && value.every(item => typeof item === 'string') ? value.join(', ')
           : typeof value === 'string' ? value : JSON.stringify(value);
@@ -705,11 +730,15 @@ async function reviewProposal(id) {
     document.getElementById('proposal-reuse-review').style.display = proposal.credentialContextChanged
       && proposal.reuseCredentials?.length ? 'block' : 'none';
     const warnings = [];
+    if (hasSshCommandSecrets(proposal.config)) warnings.push(SSH_COMMAND_SECRETS_WARNING);
     if (proposal.config.policy?.default === 'auto_approve' || proposal.config.policy?.rules?.some(rule => rule.action === 'auto_approve')) {
       warnings.push('Some API requests will be automatically approved under the proposed policy.');
     }
     if (proposal.config.http?.allowPrivateTarget || proposal.config.ssh?.allowPrivateTarget || proposal.config.ftp?.allowPrivateTarget) {
       warnings.push('This service permits connections to private network targets.');
+    }
+    if (proposal.config.ssh?.allowShell === true) {
+      warnings.push('This SSH service allows interactive shells: an approval covers every command typed in the session.');
     }
     if (proposal.config.http?.noCheckCertificate || proposal.config.ftp?.noCheckCertificate) {
       warnings.push('Upstream TLS certificate verification is disabled for this service.');
@@ -772,7 +801,9 @@ async function reviewProposal(id) {
           input.hidden = select.value !== '';
           if (input.hidden) input.value = '';
         };
-        input.placeholder = 'Stored only on ClawGuard; never returned to the agent';
+        input.placeholder = isSsh && requirement.path.startsWith('/auth/pluginConfig/commandSecrets/')
+          ? 'Used by approved SSH commands; output can reveal this value to the agent'
+          : 'Stored only on ClawGuard; never returned to the agent';
         group.appendChild(select);
         group.appendChild(input);
         proposalCredentialFields.push({ path: requirement.path, input, select, compatible });
@@ -933,6 +964,7 @@ async function populateSshKeySources(selectedService) {
 
 function resetSshWizardResult() {
   sshWizardCreated = false;
+  showCommandSecretsWarning('ssh-command-secrets-warning', servicesCache[sshWizardEditingName]?.editableConfig);
   sshScannedHostKeys = [];
   sshHostKeyScanSignature = '';
   sshSavedHostKey = '';
@@ -1211,6 +1243,11 @@ async function saveSshHost() {
   }
 }
 
+function setServiceEditorConfig(config) {
+  document.getElementById('svc-config-json').value = JSON.stringify(config, null, 2);
+  showCommandSecretsWarning('svc-command-secrets-warning', config);
+}
+
 async function showAddService() {
   if (!serviceEditingEnabled) return;
   editingServiceName = null;
@@ -1219,12 +1256,12 @@ async function showAddService() {
   document.getElementById('svc-save-btn').textContent = 'Add Service';
   document.getElementById('svc-name').disabled = false;
   document.getElementById('svc-name').value = '';
-  document.getElementById('svc-config-json').value = JSON.stringify({
+  setServiceEditorConfig({
     protocol: 'http',
     upstream: 'https://api.example.com',
     auth: { type: 'bearer', token: '' },
     policy: { default: 'require_approval' }
-  }, null, 2);
+  });
   document.getElementById('add-service-modal').classList.add('show');
   document.getElementById('add-service-error').style.display = 'none';
   await loadAllowedUpstreamsHint();
@@ -1254,7 +1291,7 @@ async function showEditService(name) {
   document.getElementById('svc-save-btn').textContent = 'Save Changes';
   document.getElementById('svc-name').disabled = true;
   document.getElementById('svc-name').value = name;
-  document.getElementById('svc-config-json').value = JSON.stringify(svc.editableConfig, null, 2);
+  setServiceEditorConfig(svc.editableConfig);
   document.getElementById('add-service-error').style.display = 'none';
   document.getElementById('add-service-modal').classList.add('show');
   await loadAllowedUpstreamsHint();
@@ -1275,7 +1312,7 @@ async function showDuplicateService(name) {
   document.getElementById('svc-save-btn').textContent = 'Create Duplicate';
   document.getElementById('svc-name').disabled = false;
   document.getElementById('svc-name').value = candidate;
-  document.getElementById('svc-config-json').value = JSON.stringify(svc.editableConfig, null, 2);
+  setServiceEditorConfig(svc.editableConfig);
   document.getElementById('add-service-error').style.display = 'none';
   document.getElementById('add-service-modal').classList.add('show');
   await loadAllowedUpstreamsHint();

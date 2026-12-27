@@ -1,3 +1,4 @@
+import type { SshCommandSummary } from './ssh-command';
 import {
   Approval,
   ServiceConfig,
@@ -375,15 +376,24 @@ export class ApprovalManager {
     agentIp: string,
     meta?: RequestMeta,
     timeoutMs: number = this.approvalTimeout,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    command?: SshCommandSummary
   ): Promise<boolean> {
     const generation = this.serviceGenerations.get(service) ?? 0;
     // Keep the public signature aligned with checkApproval while making it
     // explicit that SSH policy rules are not consulted.
-    const temporary = signal?.aborted ? undefined : this.temporaryApproval(service, serviceConfig);
+    // A temporary /allow grant never covers a command that injects command
+    // secrets: such a command could print them back to the agent, so every
+    // one needs an explicit, per-command Telegram decision.
+    const usesSecrets = (command?.secretNames.length ?? 0) > 0;
+    const temporary = signal?.aborted || usesSecrets
+      ? undefined
+      : this.temporaryApproval(service, serviceConfig);
     if (temporary) {
-      this.notifyTemporary(temporary, SSH_SESSION_METHOD, path, agentIp,
-        withFallbackReason(meta, `Open SSH session (${path})`));
+      const mode = temporary.accessMode ? `; ${temporary.accessMode}` : '';
+      this.telegram?.notifySshAutoApproved?.(service, path, agentIp,
+        `temporary service approval until ${new Date(temporary.expiresAt).toISOString()}${mode}`,
+        withFallbackReason(meta, `Open SSH session (${path})`), command, { silent: true });
       return true;
     }
 
@@ -441,7 +451,7 @@ export class ApprovalManager {
     let result: { approved: boolean; approvedBy: string };
     try {
       result = await Promise.race([
-        this.telegram.requestSshSessionApproval(requestId, service, path, agentIp, approvalMeta),
+        this.telegram.requestSshSessionApproval(requestId, service, path, agentIp, approvalMeta, command),
         timeoutPromise,
         abortPromise,
       ]);

@@ -564,6 +564,11 @@ export async function buildAdminSshService(
   }
 
   const base = existing ? structuredClone(existing) : undefined;
+  // The wizard edits only the key and username: keep owner-managed command
+  // secrets of the service being edited instead of silently dropping them.
+  const existingCommandSecrets = isPlainObject(base?.auth.pluginConfig)
+    ? base.auth.pluginConfig['commandSecrets']
+    : undefined;
   const service: ServiceConfig = {
     ...(base || {}),
     protocol: 'ssh',
@@ -572,7 +577,11 @@ export async function buildAdminSshService(
       type: 'plugin',
       token: 'unused',
       pluginPath: 'ssh-agent-key',
-      pluginConfig: { username, privateKey },
+      pluginConfig: {
+        username,
+        privateKey,
+        ...(existingCommandSecrets !== undefined ? { commandSecrets: existingCommandSecrets } : {}),
+      },
     },
     policy: base?.policy || { default: 'require_approval' },
     ssh: {

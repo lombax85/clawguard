@@ -436,3 +436,36 @@ test('HTTP policy stays explicit and new SSH/FTP decisions resume at temporary a
     } finally { t.mock.timers.reset(); }
   });
 });
+
+test('/allow never covers SSH commands that inject command secrets', async () => {
+  const { analyzeSshCommand } = require('../dist/ssh-command');
+  await fixture(async f => {
+    f.config.services.ssh = { ...f.config.services.app, protocol: 'ssh', upstream: 'ssh://test.example:22' };
+    await f.transport.command('/allow ssh 30m');
+
+    // Without secrets the grant applies and the silent log shows the command.
+    const plain = analyzeSshCommand('df -h').summary;
+    let before = f.transport.messages.length;
+    assert.equal(await f.manager.checkSshSessionApproval('ssh', f.config.services.ssh, 'exec test.example:22',
+      '127.0.0.1', undefined, 5000, undefined, plain), true);
+    const log = f.transport.messages.slice(before);
+    assert.equal(log.length, 1);
+    assert.ok(log[0].text.includes('<pre>df -h</pre>'));
+    assert.equal(log[0].options.disable_notification, true);
+
+    // With a secret placeholder an explicit per-command decision is required.
+    const secret = analyzeSshCommand('mysql -p{{secret:db_prod}} -e "select 1"').summary;
+    before = f.transport.messages.length;
+    const decision = f.manager.checkSshSessionApproval('ssh', f.config.services.ssh, 'exec test.example:22',
+      '127.0.0.1', undefined, 5000, undefined, secret);
+    let prompt;
+    for (let attempt = 0; attempt < 100 && !prompt; attempt++) {
+      prompt = f.transport.messages.slice(before).find(msg => msg.options.reply_markup);
+      if (!prompt) await delay(5);
+    }
+    assert.ok(prompt, 'a command with secrets must ask for a Telegram decision despite /allow');
+    assert.match(prompt.text, /temporary \/allow grants do not apply/);
+    await f.transport.tap(prompt, button(prompt, '❌ Deny'));
+    assert.equal(await decision, false);
+  });
+});

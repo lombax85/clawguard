@@ -154,6 +154,7 @@ services:
 
   # ─── Experimental SSH access gateway ────────────────────
   # SSH services always require one explicit Telegram approval per session.
+  # Exec requests show the exact command in the approval message.
   # strictMode keeps them YAML-only by default; editable admin mode can clone
   # the complete service while keeping the private key inside ClawGuard. The
   # key is never returned to the browser/client or written to a private-key file.
@@ -167,6 +168,10 @@ services:
   #     pluginConfig:
   #       username: deploy                     # fixed upstream account
   #       privateKey: "vault:secret/data/ssh/production#privateKey"
+  #       # Optional values an approved command can reference as {{secret:NAME}}.
+  #       # Telegram shows the placeholder; the value is bound after approval.
+  #       commandSecrets:
+  #         db_prod: "vault:secret/data/ssh/production#dbPassword"
   #   policy:
   #     default: require_approval              # SSH never reuses cached HTTP approvals
   #   ssh:
@@ -177,6 +182,9 @@ services:
   #     # Or omit knownHostKey and remember the first approved connection's key:
   #     # trustOnFirstUse: true
   #     allowPrivateTarget: false              # set true explicitly for a private/LAN target
+  #     # Interactive shells are disabled by default: Telegram would approve
+  #     # only the session, not the commands typed in it.
+  #     # allowShell: true
 
   # ─── Experimental FTP/FTPS access gateway ────────────────
   # One explicit Telegram approval chooses read-only or read/write access and

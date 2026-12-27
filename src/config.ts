@@ -298,6 +298,9 @@ export function validateSshConfiguration(config: Config): string[] {
     if (!service.ssh || typeof service.ssh.allowPrivateTarget !== 'boolean') {
       errors.push(`SSH service "${name}" must explicitly set ssh.allowPrivateTarget`);
     }
+    if (service.ssh?.allowShell !== undefined && typeof service.ssh.allowShell !== 'boolean') {
+      errors.push(`SSH service "${name}" ssh.allowShell must be a boolean`);
+    }
 
     const validation = validateSshService(service, config.security);
     if (!validation.valid) {

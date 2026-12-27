@@ -178,13 +178,6 @@ independent verification and an explicit client `known_hosts` update.
 The first forced-command argument is always the configured ClawGuard service
 alias.
 
-Interactive shell (TTY required):
-
-```bash
-ssh -t gateway@CLAWGUARD_HOST -p 2222 -- \
-  production-ssh --reason "Investigate deployment failure"
-```
-
 Single command (the second `--` separates the human-readable approval reason
 from the upstream command):
 
@@ -193,10 +186,102 @@ ssh gateway@CLAWGUARD_HOST -p 2222 -- \
   production-ssh --reason "Check the remote kernel version" -- uname -a
 ```
 
-After inbound public-key authentication, the wrapper submits only the service
-alias, inbound client IP, action type (`shell` or `exec`) and approval reason to
-the broker. The reason is bounded to 500 printable characters and appears in
-Telegram; it is never forwarded to the upstream SSH server. Legacy invocations
+Interactive shell (TTY required). **Disabled by default**: set
+`ssh.allowShell: true` on the service to allow it. A shell approval covers
+the session, not the commands typed afterwards, so prefer single commands.
+
+```bash
+ssh -t gateway@CLAWGUARD_HOST -p 2222 -- \
+  production-ssh --reason "Investigate deployment failure"
+```
+
+After inbound public-key authentication, the wrapper submits the service
+alias, inbound client IP, action type (`shell` or `exec`), approval reason and,
+for `exec`, the exact remote command to the broker. The reason is bounded to
+500 characters, refuses control, invisible and bidi formatting characters,
+and appears in Telegram; it is never forwarded to the
+upstream SSH server.
+
+### What the approver sees
+
+For `exec`, Telegram shows the exact command that will run, verbatim inside a
+code block (HTML parse mode: only `&`, `<`, `>` are entity-escaped; nothing is
+stripped or truncated), plus the secret names it uses. The command comes from
+sshd's `SSH_ORIGINAL_COMMAND` in the sidecar: it is the same string that is
+executed, so the agent cannot show one command and run another.
+
+- Commands are limited to 2048 **printable ASCII** characters. Control,
+  invisible, bidi and other non-ASCII characters are refused, so nothing in
+  the message can hide or disguise part of the command.
+- If command and reason cannot be shown in full in one Telegram message, the
+  request is refused rather than shortened.
+- After the decision (or when the request expires), the message is edited:
+  the command is replaced by its SHA-256 prefix, which is also stored in the
+  audit together with the command. Commands admitted by a temporary `/allow`
+  grant produce an info-only notice (only in chats with `/showlog on`) that
+  keeps the full command.
+- Seeing a command is not the same as understanding it (`bash script.sh`,
+  `echo … | base64 -d | sh`). Deny what you cannot read, and keep the upstream
+  account unprivileged (no sudo) and, in production, restricted on the server
+  (for example a forced command with an allowlist).
+
+### Secrets in commands: `{{secret:NAME}}`
+
+Never put passwords or tokens in a command: the agent should not know them,
+and they would end up in Telegram and in the audit. Commands that appear to
+contain a literal secret (`mysql -pXXX`, `PASSWORD=…`, `--token …`,
+`Authorization: Bearer …`, `user:pass@` URLs, well-known token formats,
+private keys) are refused before approval and are not recorded. Detection is
+best-effort.
+
+Instead, store the value in ClawGuard and reference it by name:
+
+```yaml
+services:
+  production-ssh:
+    auth:
+      type: plugin
+      pluginPath: ssh-agent-key
+      pluginConfig:
+        username: deploy
+        privateKey: "vault:secret/data/ssh/production#privateKey"
+        commandSecrets:
+          db_prod: "vault:secret/data/ssh/production#dbPassword"
+```
+
+```bash
+ssh gateway@CLAWGUARD_HOST -p 2222 -- \
+  production-ssh --reason "Count orders" -- \
+  'mysql -u app -p{{secret:db_prod}} -e "select count(*) from orders"'
+```
+
+Telegram shows `mysql -u app -p{{secret:db_prod}} …` and the line
+`Secrets injected after approval: db_prod`. Only after approval does the
+broker send the sidecar a command where the value is assigned once,
+single-quoted, to a shell variable with a random per-request name, and the
+placeholder becomes a reference to it (`"${_cg_<random>_1}"`). The value is
+therefore never parsed as shell syntax, whatever characters it contains.
+
+Rules and limits:
+
+- Names are `[A-Za-z0-9_-]{1,64}` and are bound to the service: a command can
+  use only the secrets of the service it targets. Unknown names are refused
+  before approval. Values must be single-line (up to 4096 bytes).
+- Use placeholders unquoted or inside double quotes. Inside single quotes they
+  would never be expanded, so such commands are refused.
+- A temporary `/allow <service>` grant never covers a command that contains
+  `{{secret:…}}`: such a command could print the value back to the agent, so
+  each one still needs its own Telegram decision. Commands without
+  placeholders keep using the grant.
+- `commandSecrets` values are credentials: they are redacted in the dashboard,
+  and agents cannot set them through service proposals.
+- The upstream account's login shell must be POSIX-compatible (sh, bash,
+  dash, zsh). Expanded values appear in the remote process arguments while the
+  command runs (visible to `ps` on that server) and in its output if the
+  command prints them. Approve what the command does with the secret: you see
+  every place it is used.
+- For the most sensitive credentials, prefer files on the server
+  (`~/.my.cnf`, `~/.pgpass`) that the command reads by itself. Legacy invocations
 without `--reason` receive a generic action-specific reason. The client cannot
 choose an upstream host, port, username, known-hosts line or agent socket. On
 approval, the broker returns the fixed target metadata and one ephemeral
@@ -223,7 +308,8 @@ user environment/rc files, agent forwarding, TCP/Unix-socket forwarding, X11,
 tunnels and gateway ports. The outbound client also disables all local escape
 characters and is wrapped in the broker-provided absolute session timeout.
 
-This MVP supports only an interactive shell and one exec command. It does not
+This MVP supports only one exec command and, when `ssh.allowShell: true`, an
+interactive shell. It does not
 support:
 
 - SCP or SFTP;
@@ -231,9 +317,10 @@ support:
 - local, remote, dynamic or Unix-socket forwarding;
 - inbound agent forwarding, X11 or multiple channels.
 
-The sidecar necessarily sees plaintext terminal traffic while relaying it, but
-ClawGuard's SSH audit stores metadata only and does not store terminal streams
-or full remote commands.
+The sidecar necessarily sees plaintext terminal traffic while relaying it.
+ClawGuard's SSH audit stores session metadata and, for `exec`, the approved
+command (with placeholders, never secret values) and its SHA-256. It does not
+store terminal streams or command output.
 
 ### Residual lease risk
 

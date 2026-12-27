@@ -354,6 +354,59 @@ EVENTS_AFTER_UNSUPPORTED=$(wc -l <"$TEMP_ROOT/results/events.ndjson" | tr -d ' '
   || fail 'unsupported wrapper syntax reached the broker'
 log 'PASS: unsupported command syntax fails before approval or key lease creation'
 
+grep -Fq '"command":"printf clawguard-e2e-ok"' "$TEMP_ROOT/results/events.ndjson" \
+  || fail 'broker audit did not record the exact approved command'
+log 'PASS: the exact approved command is sent to the broker and audited'
+
+log 'injecting a hostile command secret through a {{secret:NAME}} placeholder'
+E2E_COMMAND_SECRET='cg-e2e-s3cr'"'"'et"; touch /tmp/cg-e2e-pwned; echo $(id) `id` #'
+SECRET_OUTPUT=$(ssh "${SSH_COMMON[@]}" gateway@127.0.0.1 -- \
+  production --reason 'Verify command secret injection' -- \
+  "printf '%s|%s' {{secret:e2e_token}} \"x{{secret:e2e_token}}\"" \
+  2>"$TEMP_ROOT/secret.stderr") \
+  || {
+    sed -n '1,120p' "$TEMP_ROOT/secret.stderr" >&2 || true
+    fail 'command with a secret placeholder failed'
+  }
+[ "$SECRET_OUTPUT" = "$E2E_COMMAND_SECRET|x$E2E_COMMAND_SECRET" ] \
+  || fail "secret placeholder did not expand to the exact value: $SECRET_OUTPUT"
+docker exec "$UPSTREAM_CONTAINER" test ! -e /tmp/cg-e2e-pwned \
+  || fail 'a command secret value was executed as shell syntax upstream'
+if grep -Fq 'cg-e2e-s3cr' "$TEMP_ROOT/results/events.ndjson"; then
+  fail 'a command secret value reached the audit events'
+fi
+grep -Fq '{{secret:e2e_token}}' "$TEMP_ROOT/results/events.ndjson" \
+  || fail 'audit did not record the command with its placeholder'
+log 'PASS: secret placeholders expand to data only and never reach the audit'
+
+EVENTS_BEFORE_LITERAL=$(grep -F -c '"type":"start"' "$TEMP_ROOT/results/events.ndjson" || true)
+set +e
+ssh "${SSH_COMMON[@]}" gateway@127.0.0.1 -- \
+  production --reason 'Literal secret must be refused' -- \
+  'mysql -u app -pcg-literal-secret -e "select 1"' \
+  >"$TEMP_ROOT/literal.stdout" 2>"$TEMP_ROOT/literal.stderr"
+LITERAL_STATUS=$?
+set -e
+[ "$LITERAL_STATUS" -ne 0 ] || fail 'a command with a literal password unexpectedly ran'
+grep -Fq 'appears to contain a literal secret' "$TEMP_ROOT/literal.stderr" \
+  || fail 'literal secret was not refused with the expected message'
+if grep -Fq 'cg-literal-secret' "$TEMP_ROOT/results/events.ndjson"; then
+  fail 'a refused literal secret was recorded in the audit events'
+fi
+[ "$(grep -F -c '"type":"start"' "$TEMP_ROOT/results/events.ndjson" || true)" -gt "$EVENTS_BEFORE_LITERAL" ] \
+  || fail 'refused literal-secret command was not audited'
+log 'PASS: literal secrets are refused before approval and kept out of the audit'
+
+set +e
+printf 'exit\n' | ssh "${SSH_COMMON[@]}" -tt gateway@127.0.0.1 -- noshell \
+  >"$TEMP_ROOT/noshell.stdout" 2>"$TEMP_ROOT/noshell.stderr"
+NOSHELL_STATUS=${PIPESTATUS[1]}
+set -e
+[ "$NOSHELL_STATUS" -ne 0 ] || fail 'interactive shell opened on a service without allowShell'
+grep -Fq 'interactive SSH shells are disabled' "$TEMP_ROOT/noshell.stdout" "$TEMP_ROOT/noshell.stderr" \
+  || fail 'disabled interactive shell did not report the expected reason'
+log 'PASS: interactive shells are disabled unless ssh.allowShell is true'
+
 set +e
 ssh "${SSH_COMMON[@]}" -o ExitOnForwardFailure=yes \
   -R 0:127.0.0.1:22 gateway@127.0.0.1 -- \

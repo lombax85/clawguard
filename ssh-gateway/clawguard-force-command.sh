@@ -6,6 +6,7 @@ umask 077
 
 BROKER_SOCKET=${CLAWGUARD_SSH_BROKER_SOCKET:-/run/clawguard-ssh/broker.sock}
 BROKER_TIMEOUT_SECONDS=${CLAWGUARD_SSH_BROKER_TIMEOUT_SECONDS:-135}
+MAX_REMOTE_COMMAND_LENGTH=2048
 ORIGINAL_COMMAND=${SSH_ORIGINAL_COMMAND:-}
 RUNTIME_DIR=${TMPDIR:-/tmp}
 
@@ -74,6 +75,16 @@ if printf '%s' "$REASON" | LC_ALL=C grep -q '[[:cntrl:]]'; then
   fail 'SSH reason contains invalid control characters'
 fi
 
+# The exact command is shown to the approver, so it must be displayable as-is:
+# bounded and printable ASCII only. The broker re-validates authoritatively.
+if [ "$ACTION" = exec ]; then
+  [ "${#REMOTE_COMMAND}" -le "$MAX_REMOTE_COMMAND_LENGTH" ] \
+    || fail "remote command must be at most $MAX_REMOTE_COMMAND_LENGTH characters"
+  if printf '%s' "$REMOTE_COMMAND" | LC_ALL=C grep -q '[^ -~]'; then
+    fail 'remote command must contain printable ASCII characters only'
+  fi
+fi
+
 CLIENT_IP=unknown
 if [ -n "${SSH_CONNECTION:-}" ]; then
   CLIENT_IP=${SSH_CONNECTION%% *}
@@ -108,7 +119,9 @@ jq -cn \
   --arg clientIp "$CLIENT_IP" \
   --arg action "$ACTION" \
   --arg reason "$REASON" \
-  '{service:$service,clientIp:$clientIp,action:$action,reason:$reason}' >"$REQUEST_FILE"
+  --arg command "$REMOTE_COMMAND" \
+  '{service:$service,clientIp:$clientIp,action:$action,reason:$reason}
+   + (if $action == "exec" then {command:$command} else {} end)' >"$REQUEST_FILE"
 
 if [ ! -S "$BROKER_SOCKET" ]; then
   fail 'broker unavailable'
@@ -137,6 +150,19 @@ TARGET_PORT=$(jq -er '.target.port | select(type == "number" and . >= 1 and . <=
 TARGET_USER=$(jq -er '.target.username | select(test("^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$"))' "$RESPONSE_FILE") || fail 'invalid target username'
 HOST_KEY_ALIAS=$(jq -er '.target.hostKeyAlias | select(test("^[A-Za-z0-9._-]+$"))' "$RESPONSE_FILE") || fail 'invalid host-key alias'
 KNOWN_HOSTS_LINE=$(jq -er '.target.knownHostsLine | select(length > 0 and contains("\n") | not)' "$RESPONSE_FILE") || fail 'invalid pinned host key'
+
+EXEC_COMMAND=
+if [ "$ACTION" = exec ]; then
+  # The broker returns the approved command, with {{secret:NAME}} placeholders
+  # bound to shell variables holding the secret values. Without placeholders
+  # it must be byte-for-byte the command that was shown for approval.
+  EXEC_COMMAND=$(jq -er '.remoteCommand | select(type == "string" and length > 0 and (contains("\n") | not))' "$RESPONSE_FILE") \
+    || fail 'invalid approved remote command'
+  case "$REMOTE_COMMAND" in
+    *'{{secret:'*) ;;
+    *) [ "$EXEC_COMMAND" = "$REMOTE_COMMAND" ] || fail 'approved remote command mismatch' ;;
+  esac
+fi
 
 [ -S "$AGENT_SOCKET" ] || fail 'credential lease socket unavailable'
 printf '%s\n' "$KNOWN_HOSTS_LINE" >"$KNOWN_HOSTS_FILE"
@@ -194,5 +220,5 @@ set -- \
 if [ "$ACTION" = shell ]; then
   timeout -s TERM "$MAX_SESSION_SECONDS" ssh -tt "$@" "$TARGET_HOST"
 else
-  timeout -s TERM "$MAX_SESSION_SECONDS" ssh -T "$@" "$TARGET_HOST" "$REMOTE_COMMAND"
+  timeout -s TERM "$MAX_SESSION_SECONDS" ssh -T "$@" "$TARGET_HOST" "$EXEC_COMMAND"
 fi

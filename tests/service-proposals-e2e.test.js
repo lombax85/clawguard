@@ -154,6 +154,10 @@ test('invalid, credential-bearing, unsafe, and oversized proposals are rejected 
       { ...service(), upstream: 'http://127.0.0.1' },
       { ...service(), protocol: 'sftp' },
       JSON.parse('{"auth":{"type":"bearer","token":{"$clawguard":"credential"}},"upstream":"https://lombax.it","__proto__":{"polluted":true}}'),
+      { protocol: 'ssh', upstream: 'ssh://server.example.com:22',
+        auth: { type: 'plugin', pluginPath: 'ssh-agent-key', pluginConfig: { username: 'deploy', privateKey: credential } },
+        policy: { default: 'require_approval' },
+        ssh: { allowPrivateTarget: false, knownHostKey: { $clawguard: 'input' }, allowShell: true } },
     ];
     for (const doc of invalid) {
       const response = await request('/__proposals/services', 'POST', { name: 'invalid', config: doc });

@@ -8,6 +8,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Added
 
+- **SSH command approval**: the gateway sends the exact exec command to the
+  broker. Telegram shows it verbatim (HTML `<pre>`, never sanitized or
+  truncated) with its SHA-256; after the decision, or on timeout, the message
+  is edited so only the hash remains in the chat. Info-only `/showlog`
+  notices for commands admitted by a temporary `/allow` grant keep the full
+  command. Commands are limited to 2048 printable ASCII characters. The audit
+  stores the command and its hash. SSH approval reasons refuse invisible and
+  bidi formatting characters.
+- **SSH command secrets**: `auth.pluginConfig.commandSecrets` maps names to
+  values (secret-provider references supported). A command references them as
+  `{{secret:NAME}}`; the approver sees the placeholder and the broker binds the
+  value after approval to a randomly named, single-quoted shell variable, so a
+  value is never parsed as shell syntax. Commands that appear to contain a
+  literal secret are refused before approval and are not recorded.
+  Commands with placeholders always need an explicit Telegram decision, even
+  while a temporary `/allow` grant is active for the service.
+
 - **Telegram approval buttons**: `/allow` opens a paginated service picker;
   `/allow <service>` opens that service directly. Duration buttons offer 15m,
   30m, 1h, 4h, 8h and 24h. FTP/FTPS requires an access-mode choice. Confirmation
@@ -61,6 +78,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - **Read-only FTPS upload rejection**: eagerly completes the passive data-channel TLS handshake and closes failed `STOR`/`APPE` sockets, so clients receive the FTP denial immediately instead of timing out; the real Docker E2E now verifies both commands over FTP and explicit FTPS and confirms that no file is created.
 - **Telegram 409 polling restart loop**: removed the scheduled/raw-`getUpdates` lock-reclaim path that could create two long-poll chains inside one ClawGuard process. Poll ownership recovery now performs a graceful serialized stop, waits 15 seconds, retries once without replacing a live poll, and opens a fail-closed circuit after a second conflict so a genuinely duplicated deployment cannot create an infinite request/log storm. Pending and new approvals are denied immediately while the circuit is open. Polling transport and shutdown are bounded, recovery timers cannot survive teardown, and the dashboard exposes conflict/retry/circuit state.
 - **Telegram polling dependency**: upgraded `node-telegram-bot-api` from 0.66 to 1.2 and removed the obsolete DefinitelyTyped package. Lockfile dependency updates resolve the audit findings present in the previous tree.
+
+### Changed
+
+- **SSH interactive shells are disabled by default**. Set
+  `ssh.allowShell: true` on a service to re-enable them; a shell approval
+  covers every command typed in the session. `allowShell` is owner-only:
+  agent service proposals cannot set it.
 
 ### Security
 - **VMware ESXi credential and session isolation**: added a built-in SOAP auth

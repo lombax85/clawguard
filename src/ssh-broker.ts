@@ -14,10 +14,23 @@ import {
 } from './ssh-credential-plugins/ISshCredentialPlugin';
 import { getSshCredentialPlugin } from './ssh-credential-plugins/loader';
 import { SshAgentLease, SshAgentLeaseError, SshAgentLeaseManager } from './ssh-agent-lease';
+import {
+  analyzeSshCommand,
+  buildRemoteCommand,
+  SecretPlaceholder,
+  SshCommandError,
+  SshCommandSummary,
+  validateSshCommandShape,
+} from './ssh-command';
+import { escapeTelegramHtml, SSH_APPROVAL_VARIABLE_BUDGET } from './telegram-html';
 
-const MAX_BODY_BYTES = 4096;
+const MAX_BODY_BYTES = 16 * 1024;
 const MAX_SERVICE_LENGTH = 64;
 const MAX_USERNAME_LENGTH = 64;
+// The reason is shown next to the command: refuse control characters and
+// invisible/bidi formatting (Unicode Cf, line/paragraph separators) that could
+// disguise the approval message. Accented letters stay allowed.
+const INVALID_REASON_CHARACTERS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\p{Cf}]/u;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{32,64}$/;
 const SESSION_COMPLETION_GRACE_MS = 10_000;
 const SESSION_ACTIVATION_TIMEOUT_MS = 10_000;
@@ -32,6 +45,7 @@ const SSH_SETUP_ERRORS = {
   ssh_credential_retrieval_failed: 'SSH credential plugin could not retrieve credentials',
   ssh_credential_timeout: 'SSH credential retrieval timed out',
   ssh_username_invalid: 'SSH credential plugin returned an invalid username',
+  ssh_command_secret_missing: 'A secret referenced by the approved command is not provided by the SSH credential plugin',
   ssh_session_storage_failed: 'SSH session could not be recorded in the ClawGuard database',
   ssh_agent_lease_failed: 'SSH credential lease could not be created; check ssh-agent runtime permissions and capacity',
   ssh_agent_start_failed: 'ClawGuard could not start ssh-agent',
@@ -48,6 +62,7 @@ interface BrokerSessionRequest {
   clientIp: string;
   action: SshSessionAction;
   reason?: string;
+  command?: string;
 }
 
 interface BrokerCompletionRequest {
@@ -75,7 +90,8 @@ interface ApprovalManagerContract {
     agentIp: string,
     meta: RequestMeta | undefined,
     timeoutMs: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    command?: SshCommandSummary
   ): Promise<boolean>;
 }
 
@@ -130,9 +146,10 @@ function parseSessionRequest(value: unknown): BrokerSessionRequest {
   if (!isPlainObject(value)) {
     throw new BrokerHttpError(400, 'invalid session request');
   }
-  const allowedKeys = new Set(['service', 'clientIp', 'action', 'reason']);
-  if (!hasExactlyKeys(value, ['service', 'clientIp', 'action'])
-    && (Object.keys(value).length !== 4 || Object.keys(value).some((key) => !allowedKeys.has(key)))) {
+  const allowedKeys = new Set(['service', 'clientIp', 'action', 'reason', 'command']);
+  const keys = Object.keys(value);
+  if (keys.some((key) => !allowedKeys.has(key))
+    || !['service', 'clientIp', 'action'].every((key) => Object.hasOwn(value, key))) {
     throw new BrokerHttpError(400, 'invalid session request');
   }
   if (typeof value.service !== 'string'
@@ -150,15 +167,41 @@ function parseSessionRequest(value: unknown): BrokerSessionRequest {
     && (typeof value.reason !== 'string'
       || value.reason.trim().length === 0
       || value.reason.length > 500
-      || /[\u0000-\u001f\u007f]/.test(value.reason))) {
+      || INVALID_REASON_CHARACTERS.test(value.reason))) {
     throw new BrokerHttpError(400, 'invalid SSH reason');
+  }
+  // The exact exec command is part of the approval; a shell carries none.
+  if (value.action === 'shell' && value.command !== undefined) {
+    throw new BrokerHttpError(400, 'an interactive shell request must not carry a command');
+  }
+  let command: string | undefined;
+  if (value.action === 'exec') {
+    try {
+      command = validateSshCommandShape(value.command);
+    } catch (err) {
+      throw new BrokerHttpError(400, err instanceof SshCommandError ? err.message : 'invalid remote command');
+    }
   }
   return {
     service: value.service,
     clientIp: value.clientIp,
     action: value.action,
     reason: typeof value.reason === 'string' ? value.reason.trim() : undefined,
+    command,
   };
+}
+
+/**
+ * Names of command secrets declared in the service's plugin config. Only
+ * names are read here (values stay inside the credential plugin). Returns
+ * undefined when a custom plugin may supply secrets the config cannot list.
+ */
+function configuredCommandSecretNames(service: ServiceConfig): Set<string> | undefined {
+  const declared = service.auth.pluginConfig?.['commandSecrets'];
+  if (declared && typeof declared === 'object' && !Array.isArray(declared)) {
+    return new Set(Object.keys(declared));
+  }
+  return service.auth.pluginPath === 'ssh-agent-key' ? new Set() : undefined;
 }
 
 function parseCompletionRequest(value: unknown): BrokerCompletionRequest {
@@ -469,13 +512,43 @@ export class SshBroker {
     req.once('aborted', markDisconnected);
     res.once('close', markDisconnected);
 
+    // Analyze the command before recording it: a command rejected for a
+    // literal secret must not be persisted in the audit database.
+    let commandSummary: SshCommandSummary | undefined;
+    let placeholders: SecretPlaceholder[] = [];
+    let commandRejection: string | undefined;
+    if (input.action === 'exec' && input.command !== undefined) {
+      try {
+        ({ summary: commandSummary, placeholders } = analyzeSshCommand(input.command));
+        const displayed = escapeTelegramHtml(commandSummary.command).length
+          + escapeTelegramHtml(input.reason ?? '').length;
+        if (displayed > SSH_APPROVAL_VARIABLE_BUDGET) {
+          commandSummary = undefined;
+          commandRejection = 'remote command and reason are too long to be shown in full for approval';
+        }
+      } catch (err) {
+        if (!(err instanceof SshCommandError)) throw err;
+        commandRejection = err.message;
+      }
+    }
+
     this.dependencies.audit.startSshSession({
       id: sessionId,
       service: input.service,
       clientIp: input.clientIp,
       action: input.action,
       outcome: 'received',
+      command: commandSummary?.command ?? null,
+      commandSha256: commandSummary?.sha256 ?? null,
     });
+
+    if (commandRejection !== undefined) {
+      this.dependencies.audit.finalizeSshSession(sessionId, {
+        outcome: 'command_rejected',
+        closeReason: 'remote_command_rejected',
+      });
+      throw new BrokerHttpError(400, commandRejection);
+    }
 
     const service = this.config.services[input.service];
     if (!service || service.protocol !== 'ssh' || !service.ssh) {
@@ -484,6 +557,27 @@ export class SshBroker {
         closeReason: 'unknown_or_non_ssh_service',
       });
       throw new BrokerHttpError(404, 'unknown SSH service');
+    }
+
+    if (input.action === 'shell' && service.ssh.allowShell !== true) {
+      this.dependencies.audit.finalizeSshSession(sessionId, {
+        outcome: 'shell_disabled',
+        closeReason: 'interactive_shell_disabled',
+      });
+      throw new BrokerHttpError(403,
+        'interactive SSH shells are disabled for this service; run one command with: SERVICE --reason REASON -- COMMAND');
+    }
+
+    const knownSecretNames = configuredCommandSecretNames(service);
+    const unknownSecret = knownSecretNames
+      ? commandSummary?.secretNames.find((name) => !knownSecretNames.has(name))
+      : undefined;
+    if (unknownSecret !== undefined) {
+      this.dependencies.audit.finalizeSshSession(sessionId, {
+        outcome: 'command_rejected',
+        closeReason: 'unknown_command_secret',
+      });
+      throw new BrokerHttpError(400, `unknown secret placeholder for this service: ${unknownSecret}`);
     }
 
     const target = parseConfiguredTarget(service);
@@ -548,7 +642,8 @@ export class SshBroker {
             input.clientIp,
             input.reason ? { reason: input.reason } : undefined,
             this.config.sshBroker.approvalTimeoutMs,
-            this.shutdownController.signal
+            this.shutdownController.signal,
+            commandSummary
           )
         );
       } catch (err) {
@@ -588,6 +683,7 @@ export class SshBroker {
       }
 
       let lease: SshAgentLease | undefined;
+      let remoteCommand: string | undefined;
       let activeRegistration: ActiveBrokerSession | undefined;
       let failureCode: keyof typeof SSH_SETUP_ERRORS = 'ssh_host_identity_storage_failed';
       try {
@@ -625,6 +721,12 @@ export class SshBroker {
         try {
           failureCode = 'ssh_username_invalid';
           validateUsername(credentials.username);
+          if (commandSummary) {
+            failureCode = 'ssh_command_secret_missing';
+            remoteCommand = buildRemoteCommand(
+              commandSummary.command, placeholders, credentials.commandSecrets ?? {}
+            );
+          }
           failureCode = 'ssh_session_storage_failed';
           this.dependencies.audit.updateSshSession(sessionId, { upstreamUser: credentials.username });
           failureCode = 'ssh_agent_lease_failed';
@@ -703,6 +805,7 @@ export class SshBroker {
             hostKeyAlias,
             knownHostsLine: `${hostKeyAlias} ${knownHostKey}`,
           },
+          ...(remoteCommand !== undefined ? { remoteCommand } : {}),
         });
         if (!responseStarted) {
           throw new BrokerHttpError(499, 'SSH gateway client disconnected');

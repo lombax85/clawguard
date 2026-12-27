@@ -57,3 +57,25 @@ test('admin SSH host-key scan returns a normalized fingerprint without trusting 
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('SSH wizard edits keep the service command secrets and allowShell choice', async () => {
+  const { buildAdminSshService } = require('../dist/admin-ssh');
+  const existing = {
+    protocol: 'ssh',
+    upstream: 'ssh://old.example.com:22',
+    auth: {
+      type: 'plugin', token: 'unused', pluginPath: 'ssh-agent-key',
+      pluginConfig: { username: 'deploy', privateKey: 'existing-key', commandSecrets: { db_prod: 'pw' } },
+    },
+    policy: { default: 'require_approval' },
+    ssh: { trustOnFirstUse: true, allowPrivateTarget: false, allowShell: true },
+  };
+  const { service } = await buildAdminSshService({
+    name: 'prod', host: 'new.example.com', port: 2222, username: 'ops',
+    allowPrivateTarget: false, trustOnFirstUse: true, key: { mode: 'keep' },
+  }, { services: { prod: existing } }, {}, existing);
+  assert.deepEqual(service.auth.pluginConfig, {
+    username: 'ops', privateKey: 'existing-key', commandSecrets: { db_prod: 'pw' },
+  });
+  assert.equal(service.ssh.allowShell, true);
+});
