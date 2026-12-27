@@ -11,8 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - **SSH command approval**: the gateway sends the exact exec command to the
   broker. Telegram shows it verbatim (HTML `<pre>`, never sanitized or
   truncated) with its SHA-256; after the decision, or on timeout, the message
-  is edited so only the hash remains in the chat. Commands are limited to 2048
-  printable ASCII characters. The audit stores the command and its hash.
+  is edited so only the hash remains in the chat. Info-only `/showlog`
+  notices for commands admitted by a temporary `/allow` grant keep the full
+  command. Commands are limited to 2048 printable ASCII characters. The audit
+  stores the command and its hash. SSH approval reasons refuse invisible and
+  bidi formatting characters.
 - **SSH command secrets**: `auth.pluginConfig.commandSecrets` maps names to
   values (secret-provider references supported). A command references them as
   `{{secret:NAME}}`; the approver sees the placeholder and the broker binds the
@@ -80,7 +83,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 - **SSH interactive shells are disabled by default**. Set
   `ssh.allowShell: true` on a service to re-enable them; a shell approval
-  covers every command typed in the session.
+  covers every command typed in the session. `allowShell` is owner-only:
+  agent service proposals cannot set it.
 
 ### Security
 - **VMware ESXi credential and session isolation**: added a built-in SOAP auth
@@ -148,10 +152,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Admin deny response now includes `clientIp` + hint when access is blocked by `admin.allowedIPs`, to speed up network/debug setup.
 
 ### Changed
-
-- **SSH interactive shells are disabled by default**. Set
-  `ssh.allowShell: true` on a service to re-enable them; a shell approval
-  covers every command typed in the session.
 - **Telegram polling restart is now cancel-first and bounded**: scheduled/watchdog restarts cancel the current long-poll instead of waiting for it forever, preventing the known state where approval messages still send but button callbacks are no longer consumed.
 - **Telegram 409 conflicts now trigger recovery** instead of being ignored indefinitely. Repeated polling errors are counted and surfaced through health diagnostics.
 - **Service overrides are ignored in strict mode** so stale SQLite admin overrides cannot shadow `clawguard.yaml` unless `admin.strictMode: false` is explicitly configured.

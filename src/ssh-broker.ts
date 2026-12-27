@@ -27,6 +27,10 @@ import { escapeTelegramHtml, SSH_APPROVAL_VARIABLE_BUDGET } from './telegram-htm
 const MAX_BODY_BYTES = 16 * 1024;
 const MAX_SERVICE_LENGTH = 64;
 const MAX_USERNAME_LENGTH = 64;
+// The reason is shown next to the command: refuse control characters and
+// invisible/bidi formatting (Unicode Cf, line/paragraph separators) that could
+// disguise the approval message. Accented letters stay allowed.
+const INVALID_REASON_CHARACTERS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\p{Cf}]/u;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{32,64}$/;
 const SESSION_COMPLETION_GRACE_MS = 10_000;
 const SESSION_ACTIVATION_TIMEOUT_MS = 10_000;
@@ -163,7 +167,7 @@ function parseSessionRequest(value: unknown): BrokerSessionRequest {
     && (typeof value.reason !== 'string'
       || value.reason.trim().length === 0
       || value.reason.length > 500
-      || /[\u0000-\u001f\u007f]/.test(value.reason))) {
+      || INVALID_REASON_CHARACTERS.test(value.reason))) {
     throw new BrokerHttpError(400, 'invalid SSH reason');
   }
   // The exact exec command is part of the approval; a shell carries none.

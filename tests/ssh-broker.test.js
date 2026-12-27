@@ -484,6 +484,11 @@ test('unknown, non-SSH, and extra request fields fail closed before credentials'
     const invalidReason = await openSession(harness.config.sshBroker.socketPath, {
       reason: 'bad\nreason',
     });
+    for (const reason of ['bidi \u202e override', 'zero\u200bwidth', 'line\u2028separator', 'c1\u0085control']) {
+      const response = await openSession(harness.config.sshBroker.socketPath, { reason });
+      assert.equal(response.status, 400, JSON.stringify(reason));
+      assert.deepEqual(response.body, { error: 'invalid SSH reason' });
+    }
 
     assert.equal(unknown.status, 404);
     assert.equal(nonSsh.status, 404);

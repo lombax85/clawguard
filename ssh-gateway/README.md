@@ -198,7 +198,8 @@ ssh -t gateway@CLAWGUARD_HOST -p 2222 -- \
 After inbound public-key authentication, the wrapper submits the service
 alias, inbound client IP, action type (`shell` or `exec`), approval reason and,
 for `exec`, the exact remote command to the broker. The reason is bounded to
-500 printable characters and appears in Telegram; it is never forwarded to the
+500 characters, refuses control, invisible and bidi formatting characters,
+and appears in Telegram; it is never forwarded to the
 upstream SSH server.
 
 ### What the approver sees
@@ -216,7 +217,9 @@ executed, so the agent cannot show one command and run another.
   request is refused rather than shortened.
 - After the decision (or when the request expires), the message is edited:
   the command is replaced by its SHA-256 prefix, which is also stored in the
-  audit together with the command.
+  audit together with the command. Commands admitted by a temporary `/allow`
+  grant produce an info-only notice (only in chats with `/showlog on`) that
+  keeps the full command.
 - Seeing a command is not the same as understanding it (`bash script.sh`,
   `echo … | base64 -d | sh`). Deny what you cannot read, and keep the upstream
   account unprivileged (no sudo) and, in production, restricted on the server
